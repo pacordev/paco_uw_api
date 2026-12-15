@@ -224,9 +224,14 @@ exception — they're not applicant-facing, and use their own single-key model i
 - **Rate limiting.** `app/limiter.py` sets up a `slowapi` `Limiter`, in-memory (Render's free
   tier is a single instance — no shared backend needed; a paid tier with multiple instances
   would need Redis instead, since in-memory counts don't cross processes). Keyed off
-  `X-Forwarded-For` rather than the raw connecting IP — Render terminates the connection at
-  its edge proxy, so `request.client.host` would be the proxy for every caller, not the real
-  client. Per-IP limits: `POST /quotes` **10/minute** (tightest — it's the resource-creation
+  the client IP header our own edge proxy sets (`True-Client-IP` on Render, picked
+  automatically from the `RENDER` env var, or set `CLIENT_IP_HEADER` yourself; empty means
+  trust no header and use the socket address, which is the local default) — never off
+  `X-Forwarded-For` first, because Render only appends to what the caller sent, so its first
+  entry is caller-controlled and rotating fake values would dodge every limit. If the
+  trusted header is ever missing the limiter falls back to the old `X-Forwarded-For` first
+  entry, since the socket address behind Render is the proxy and would lump everyone into one
+  bucket. Per-IP limits: `POST /quotes` **10/minute** (tightest — it's the resource-creation
   endpoint), `POST /quotes/{quote_id}/answers` **30/minute**, `POST /quotes/{quote_id}/evaluate`
   **20/minute**, every admin route (all four in `app/admin.py`) also **20/minute** — tighter
   than the public `GET` default since these guard a single static secret with no lockout,
@@ -420,12 +425,12 @@ left nothing behind).
 
 Rate limiting is **off** for most of the suite - these tests fire many requests back-to-back
 through one `TestClient`, which all share a single IP bucket ("testclient", since there's no
-real proxy setting `X-Forwarded-For`), and that has nothing to do with what those tests are
+real proxy setting the client IP header), and that has nothing to do with what those tests are
 checking. `tests/test_rate_limiting.py` re-enables it (`fastapi_app.state.limiter.enabled =
 True` — `fastapi_app` is `app.main`'s underlying FastAPI instance, exported separately
 because `app` itself is now wrapped by `MaxBodySizeMiddleware` and no longer exposes
 `.state` directly, see `app/body_limit.py`) just for its own two assertions, using a
-distinct `X-Forwarded-For` per test so it doesn't collide with anything else, and turns it
+distinct `True-Client-IP` per test (`conftest.py` sets `CLIENT_IP_HEADER` to it) so it doesn't collide with anything else, and turns it
 back off in a `finally` afterward.
 
 Coverage: health, products/questions (including that `expected_answer` never leaks), quote

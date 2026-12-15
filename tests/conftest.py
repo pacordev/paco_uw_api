@@ -47,6 +47,9 @@ os.environ["ADMIN_API_KEY"] = "test-admin-key"
 # TestClient, all sharing one IP bucket. test_rate_limiting.py re-enables it for its own
 # assertions and turns it back off afterward, so it doesn't leak into the rest of the suite.
 os.environ["RATE_LIMIT_ENABLED"] = "false"
+# stand-in for the header Render's edge sets in prod (see app/limiter.py), so the rate limit
+# tests can give each test its own client IP
+os.environ["CLIENT_IP_HEADER"] = "true-client-ip"
 
 
 async def _rebuild_test_database() -> None:

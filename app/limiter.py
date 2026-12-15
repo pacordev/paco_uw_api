@@ -19,13 +19,31 @@ from starlette.responses import JSONResponse
 from app.abuse_log import log_rate_limit_exceeded
 
 
+# Name of the request header our own edge proxy sets to the real client IP, overwriting
+# whatever the caller sent. Only a header like that is safe to key rate limits on - a normal
+# X-Forwarded-For isn't, since Render keeps what the client put in it and just appends to the
+# end, so the first entry is whatever the caller says it is (they could send a new fake one on
+# every request and never hit a limit). Render's edge sets True-Client-IP itself, and it sets
+# RENDER=true in the environment, so that's the default there. Anywhere else the default is
+# no header at all: nobody in front of us to trust, so we use the socket's address.
+# CLIENT_IP_HEADER overrides it ("" turns it off).
+_IP_HEADER = os.environ.get(
+    "CLIENT_IP_HEADER", "true-client-ip" if os.environ.get("RENDER") else ""
+).strip().lower()
+
+
 def _client_ip(request: Request) -> str:
-    # Render terminates the connection at its edge proxy, so request.client.host
-    # would be Render's proxy for every single caller, not the real client - has
-    # to key off X-Forwarded-For (which Render sets) or everyone shares one bucket.
-    forwarded = request.headers.get("x-forwarded-for")
-    if forwarded:
-        return forwarded.split(",")[0].strip()
+    if _IP_HEADER:
+        trusted = request.headers.get(_IP_HEADER, "").split(",")[0].strip()
+        if trusted:
+            return trusted
+        # The header should always be there behind our proxy. If it somehow isn't, fall back
+        # to the old X-Forwarded-For behavior (spoofable, but no worse than before) instead
+        # of the socket address, which behind Render is the proxy's - that would put every
+        # caller into one shared bucket.
+        forwarded = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+        if forwarded:
+            return forwarded
     return request.client.host if request.client else "unknown"
 
 

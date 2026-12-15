@@ -27,10 +27,10 @@ from fastapi import APIRouter, Header, HTTPException, Request, Response
 from app import db
 from app.limiter import limiter
 from app.models import (
+    AdminQuestionOut,
     ProductCreate,
     ProductOut,
     QuestionCreate,
-    QuestionOut,
     RuleConditionIn,
     RuleCreate,
     RuleOut,
@@ -75,11 +75,12 @@ async def create_product(
 
     try:
         row = await pool.fetchrow(
-            "INSERT INTO insurance_product (code, name, description) VALUES ($1, $2, $3) "
-            "RETURNING code, name, description",
+            "INSERT INTO insurance_product (code, name, description, flow_mode) "
+            "VALUES ($1, $2, $3, $4) RETURNING code, name, description, flow_mode",
             body.code,
             body.name,
             body.description,
+            body.flow_mode,
         )
     except asyncpg.exceptions.UniqueViolationError as exc:
         raise HTTPException(status_code=409, detail=f"Product code already exists: {body.code}") from exc
@@ -87,7 +88,7 @@ async def create_product(
     return ProductOut(**dict(row))
 
 
-@router.post("/products/{code}/questions", response_model=QuestionOut, status_code=201)
+@router.post("/products/{code}/questions", response_model=AdminQuestionOut, status_code=201)
 @limiter.limit("20/minute")
 async def add_product_question(
     request: Request,
@@ -95,7 +96,7 @@ async def add_product_question(
     code: str,
     body: QuestionCreate,
     x_admin_key: str = Header(..., alias="X-Admin-Key"),
-) -> QuestionOut:
+) -> AdminQuestionOut:
     _require_admin(x_admin_key)
     pool = db.get_pool()
 
@@ -130,14 +131,16 @@ async def add_product_question(
                 await conn.execute(
                     """
                     INSERT INTO product_question
-                        (product_id, question_id, sequence, is_mandatory, expected_answer)
-                    VALUES ($1, $2, $3, $4, $5)
+                        (product_id, question_id, sequence, is_mandatory, expected_answer,
+                         on_fail_outcome)
+                    VALUES ($1, $2, $3, $4, $5, $6::uw_outcome)
                     """,
                     product["id"],
                     question["id"],
                     body.sequence,
                     body.is_mandatory,
                     body.expected_answer,
+                    body.on_fail_outcome,
                 )
             except asyncpg.exceptions.UniqueViolationError as exc:
                 raise HTTPException(
@@ -146,13 +149,15 @@ async def add_product_question(
                     f"already used on product {code}",
                 ) from exc
 
-    return QuestionOut(
+    return AdminQuestionOut(
         question_code=body.question_code,
         text=body.text,
         answer_type=body.answer_type,
         enum_options=body.enum_options,
         sequence=body.sequence,
         is_mandatory=body.is_mandatory,
+        expected_answer=body.expected_answer,
+        on_fail_outcome=body.on_fail_outcome,
     )
 
 

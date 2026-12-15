@@ -133,6 +133,27 @@ locally (see above), three views of it:
   validation trigger for its question's `answer_type`. Answers are upserted, so resubmitting
   a question corrects it. The whole batch is one transaction — one bad answer rolls back the
   rest, no partial writes.
+- **Sequential products** (`insurance_product.flow_mode = 'sequential'`, see
+  `underwritting/sql/phase9_sequential_flow.sql`). Instead of everything at once, the next
+  question only unlocks if the previous answer equals its `expected_answer` (a null
+  `expected_answer` never gates). What changes on the endpoints above:
+  - `GET /products/{code}/questions` returns only the first question.
+  - `POST .../answers` returns three extra fields: `status` (`in_progress` | `complete` |
+    `stopped`), `next_question` (same shape as the questions list) and `outcome` (set when
+    stopped). They're all `null` on `all_at_once` products, so the old shape is unchanged.
+    Answering a question that isn't the next one, or any question after a stop, is a 409
+    and rolls back the batch. No going back to edit an earlier answer either.
+  - A failed gate records `product_question.on_fail_outcome` (default `decline`) as a
+    `quote_evaluation` row with strategy `gate`. `POST .../evaluate` on a stopped quote
+    returns that row (`strategy: "gate"`, `trigger.rule_name: "Gate on <question_code>"`)
+    whatever strategy was asked for. A completed sequential quote evaluates normally.
+  - Admin: `POST /products` takes `flow_mode`, `POST /products/{code}/questions` takes
+    `on_fail_outcome`.
+  - Admin view: `GET /products/{code}/questions` also takes an optional `X-Admin-Key`. A
+    valid key returns every question (not just the first) plus `expected_answer` and
+    `on_fail_outcome` on each one. A wrong key is a 401. Without the header the response is
+    the applicant view, which never has those two fields. `POST /products/{code}/questions`
+    echoes them back too.
 - `POST /quotes/{quote_id}/evaluate` — same `X-Quote-Token` requirement and same-message
   404s as the answers endpoint. `{strategy: "full" | "short_circuit"}` → `{quote_id, strategy,
   outcome, evaluated_at, trigger}`. Thin wrapper over `evaluate_and_record_quote` — the
@@ -261,19 +282,19 @@ There's a ready-made collection in `postman/` — no need to build requests by h
 2. **Select the environment** — top-right dropdown in Postman, pick "Underwriting API -
    Local". It sets `base_url` (`http://localhost:8000`) and `product_code` (`LIFE_SIMPLE`),
    plus empty `quote_id`/`access_token`/`admin_product_code`/`admin_quote_id`/
-   `admin_access_token` values that get filled in automatically as you run requests (see
+   `admin_access_token` and `seq_*` values that get filled in automatically as you run requests (see
    below).
 3. **Fill in `admin_key` yourself** — it's deliberately left blank in the checked-in
    environment file (marked as a Postman "secret" variable) rather than baking in a real
    credential. Paste in the same value as this repo's local `.env`'s `ADMIN_API_KEY`. Only
-   the requests in the two "Admin" folders use it; everything else works without it.
+   the requests in the two "Admin" folders and the two "Sequential" folders use it; everything else works without it.
 4. **Make sure the app is actually running** first — docker Postgres up (`docker compose up
    -d` in `../underwritting`) and `uvicorn app.main:app --reload` in this repo. Postman won't
    tell you *why* a request failed if there's nothing listening on `base_url`.
 5. **Run it.** Either click through requests one at a time, or right-click the collection →
    "Run collection" to fire them all in order with the built-in test assertions.
 
-The collection is split into five folders:
+The collection is split into seven folders:
 
 - **Health** — just `GET /health`.
 - **Happy path** — list products, get a product's questions, create a quote, submit a full
@@ -306,6 +327,17 @@ The collection is split into five folders:
   question with no `enum_options` (422, Pydantic validator), re-linking the same
   question+sequence to a product (409), a rule with zero conditions (422, Pydantic validator),
   and a rule condition naming a `question_code` that doesn't exist (404).
+- **Sequential - Happy path** — creates a fresh `PM_SEQ_<timestamp>` product with
+  `flow_mode: "sequential"` and three questions (A gated on `false`, B ungated, C gated on
+  `ok` with `refer_to_insurer` as its fail outcome), then checks the applicant view shows only
+  question A with no answer key while the admin view (with `X-Admin-Key`) shows all three plus
+  their gates. It then walks one quote through A → B → C (`in_progress`, `in_progress`,
+  `complete`) and evaluates it normally, and runs a second quote that fails A's gate
+  (`stopped`, `decline`) and evaluates it to get the recorded `gate` decision. Needs
+  `{{admin_key}}`; saves `seq_quote_id`/`seq_stop_quote_id` and their tokens as it goes.
+- **Sequential - Error paths** — run after the happy path. Re-answering an earlier question
+  (409), answering after a stop (409), answering B before A (409), a wrong `X-Admin-Key` on the
+  question list (401), an invalid `flow_mode` (422) and an invalid `on_fail_outcome` (422).
 
 Each request has a `pm.test(...)` assertion on status code (and, where it matters, on the
 response body) in its **Tests** tab in Postman — green checkmarks in the response panel mean

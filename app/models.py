@@ -9,6 +9,14 @@ from pydantic import BaseModel, model_validator
 
 Strategy = Literal["full", "short_circuit"]
 Outcome = Literal["accept", "increase_premium", "refer_to_insurer", "decline"]
+# how a product asks its questions: everything at once (the original behavior) or one at a
+# time, where each answer has to match expected_answer to unlock the next (sql/phase9)
+FlowMode = Literal["all_at_once", "sequential"]
+# where a sequential quote is at: still going, got to the end, or a gate stopped it
+FlowStatus = Literal["in_progress", "complete", "stopped"]
+# 'gate' only ever shows up in responses - callers can't ask for it, it's recorded
+# automatically when a failed gate stops a quote
+RecordedStrategy = Literal["full", "short_circuit", "gate"]
 # matches uw_question.answer_type's implicit contract (see sql/phase5_hardening.sql's
 # quote_answer_validate trigger) and uw_rule_condition.operator (see
 # sql/phase3_rules_engine.sql) - neither is a DB-level CHECK constraint, so this Literal
@@ -28,6 +36,7 @@ class ProductOut(BaseModel):
     code: str
     name: str
     description: str | None = None
+    flow_mode: FlowMode = "all_at_once"
 
 
 class QuestionOut(BaseModel):
@@ -37,6 +46,13 @@ class QuestionOut(BaseModel):
     enum_options: list[str] | None = None
     sequence: int
     is_mandatory: bool
+
+
+class AdminQuestionOut(QuestionOut):
+    # what an admin sees on top of the applicant view: the gate settings. Only ever sent
+    # when a valid X-Admin-Key came with the request - expected_answer is the answer key.
+    expected_answer: str | None = None
+    on_fail_outcome: Outcome
 
 
 class QuoteCreate(BaseModel):
@@ -65,6 +81,12 @@ class AnswerOut(BaseModel):
 class AnswersSubmitOut(BaseModel):
     quote_id: int
     answers: list[AnswerOut]
+    # the three below are only filled in for sequential products, they stay null for
+    # all_at_once ones so the old response shape doesn't change for anybody
+    status: FlowStatus | None = None
+    next_question: QuestionOut | None = None
+    # set when status is 'stopped' - what the failed gate decided
+    outcome: Outcome | None = None
 
 
 class EvaluateIn(BaseModel):
@@ -82,7 +104,7 @@ class TriggerOut(BaseModel):
 
 class EvaluateOut(BaseModel):
     quote_id: int
-    strategy: Strategy
+    strategy: RecordedStrategy
     outcome: Outcome
     evaluated_at: datetime
     # None when the outcome is the 'accept' default with nothing matched - no rule to
@@ -94,6 +116,7 @@ class ProductCreate(BaseModel):
     code: str
     name: str
     description: str | None = None
+    flow_mode: FlowMode = "all_at_once"
 
 
 class QuestionCreate(BaseModel):
@@ -104,6 +127,9 @@ class QuestionCreate(BaseModel):
     sequence: int
     is_mandatory: bool = True
     expected_answer: str | None = None
+    # what the quote ends up as if the applicant fails this question's gate (sequential
+    # products only, and only matters when expected_answer is set)
+    on_fail_outcome: Outcome = "decline"
 
     @model_validator(mode="after")
     def _enum_needs_options(self) -> "QuestionCreate":

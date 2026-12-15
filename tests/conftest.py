@@ -37,6 +37,7 @@ SQL_FILES = [
     "phase6_seed_data.sql",
     "phase7_quote_access_token.sql",
     "phase8_evaluation_trigger.sql",
+    "phase9_sequential_flow.sql",
 ]
 
 os.environ["DATABASE_URL"] = TEST_DB_URL

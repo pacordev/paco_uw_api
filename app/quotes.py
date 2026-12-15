@@ -46,6 +46,7 @@ from app.models import (
     EvaluateIn,
     EvaluateOut,
     QuoteCreate,
+    QuestionOut,
     QuoteOut,
     TriggerOut,
 )
@@ -67,6 +68,32 @@ async def _require_quote_ownership(pool: asyncpg.Pool, quote_id: int, x_quote_to
     )
     if quote is None:
         raise not_found
+
+
+async def _flow_mode(conn: asyncpg.Connection | asyncpg.Pool, quote_id: int) -> str:
+    # 'all_at_once' (the original behavior) or 'sequential' - see sql/phase9_sequential_flow.sql
+    return await conn.fetchval(
+        "SELECT p.flow_mode FROM quote q JOIN insurance_product p ON p.id = q.product_id WHERE q.id = $1",
+        quote_id,
+    )
+
+
+async def _question_out(conn: asyncpg.Connection, quote_id: int, question_id: int) -> QuestionOut:
+    # same shape as GET /products/{code}/questions, so the client can render the next
+    # question without a second round trip. expected_answer is never selected.
+    row = await conn.fetchrow(
+        """
+        SELECT q.code AS question_code, q.text, q.answer_type, q.enum_options,
+               pq.sequence, pq.is_mandatory
+        FROM quote qt
+        JOIN product_question pq ON pq.product_id = qt.product_id AND pq.question_id = $2
+        JOIN uw_question q ON q.id = pq.question_id
+        WHERE qt.id = $1
+        """,
+        quote_id,
+        question_id,
+    )
+    return QuestionOut(**row)
 
 
 # stricter than the app-wide default (see app/limiter.py) - this is the resource-creation
@@ -114,8 +141,21 @@ async def submit_answers(
 
     async with pool.acquire() as conn:
         async with conn.transaction():
+            sequential = await _flow_mode(conn, quote_id) == "sequential"
             try:
                 for answer in body.answers:
+                    if sequential:
+                        # only the question the DB says is next can be answered. This also
+                        # means no going back to fix an earlier answer, otherwise a failed
+                        # gate could just be retried until it passes. 409 rolls back the
+                        # whole batch, same as any other error in here.
+                        next_id = await conn.fetchval("SELECT uw_next_question($1)", quote_id)
+                        if next_id != question_id_by_code[answer.question_code]:
+                            raise HTTPException(
+                                status_code=409,
+                                detail=f"Question {answer.question_code} isn't available yet "
+                                "(or the flow already ended)",
+                            )
                     await conn.execute(
                         """
                         INSERT INTO quote_answer (quote_id, question_id, answer_text)
@@ -131,9 +171,31 @@ async def submit_answers(
                 # the Phase 5 validation trigger rejecting answer_text for its answer_type
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+            # sequential products: tell the client where the flow stands now
+            status = None
+            next_question = None
+            gate_outcome = None
+            if sequential:
+                if await conn.fetchval("SELECT uw_gate_failed($1)", quote_id) is not None:
+                    # a gate broke -> flow is over, record what it decided (strategy 'gate')
+                    status = "stopped"
+                    gate_outcome = await conn.fetchval(
+                        "SELECT evaluate_and_record_quote($1, 'gate')", quote_id
+                    )
+                else:
+                    next_id = await conn.fetchval("SELECT uw_next_question($1)", quote_id)
+                    if next_id is None:
+                        status = "complete"
+                    else:
+                        status = "in_progress"
+                        next_question = await _question_out(conn, quote_id, next_id)
+
     return AnswersSubmitOut(
         quote_id=quote_id,
         answers=[AnswerOut(question_code=a.question_code, answer_text=a.answer_text) for a in body.answers],
+        status=status,
+        next_question=next_question,
+        outcome=gate_outcome,
     )
 
 
@@ -154,6 +216,32 @@ async def evaluate_quote(
     # see the row the first one just inserted, no race with a concurrent evaluation of the
     # same quote_id/strategy.
     async with pool.acquire() as conn:
+        # a sequential quote that a gate already stopped has its outcome decided, so hand
+        # that back instead of running the rules over answers that were never collected
+        if await _flow_mode(conn, quote_id) == "sequential":
+            failed_q_id = await conn.fetchval("SELECT uw_gate_failed($1)", quote_id)
+            if failed_q_id is not None:
+                gate = await conn.fetchrow(
+                    """
+                    SELECT outcome, evaluated_at FROM quote_evaluation
+                    WHERE quote_id = $1 AND strategy = 'gate'
+                    ORDER BY evaluated_at DESC, id DESC LIMIT 1
+                    """,
+                    quote_id,
+                )
+                failed_code = await conn.fetchval("SELECT code FROM uw_question WHERE id = $1", failed_q_id)
+                return EvaluateOut(
+                    quote_id=quote_id,
+                    strategy="gate",
+                    outcome=gate["outcome"],
+                    evaluated_at=gate["evaluated_at"],
+                    trigger=TriggerOut(
+                        rule_name=f"Gate on {failed_code}",
+                        question_codes=[failed_code],
+                        stopped_early=True,
+                    ),
+                )
+
         async with conn.transaction():
             try:
                 outcome = await conn.fetchval(

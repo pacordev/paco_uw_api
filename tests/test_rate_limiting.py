@@ -52,3 +52,16 @@ def test_rate_limit_is_scoped_per_ip_not_global(client: TestClient) -> None:
             json={"product_code": "LIFE_SIMPLE"},
         )
         assert resp.status_code == 201
+
+
+def test_questions_endpoint_is_limited_to_20_a_minute(client: TestClient) -> None:
+    # GET /products/{code}/questions also takes an optional X-Admin-Key, so it gets the same
+    # 20/minute ceiling as the admin endpoints instead of the looser app-wide default
+    headers = {"X-Forwarded-For": "203.0.113.77"}
+
+    with _rate_limiting_enabled(client):
+        for _ in range(20):
+            assert client.get("/products/LIFE_SIMPLE/questions", headers=headers).status_code == 200
+
+        blocked = client.get("/products/LIFE_SIMPLE/questions", headers=headers)
+        assert blocked.status_code == 429

@@ -200,3 +200,31 @@ def test_all_at_once_products_are_unchanged(
     assert body["status"] is None
     assert body["next_question"] is None
     assert body["outcome"] is None
+
+
+def test_parallel_submissions_for_the_same_question_cant_both_win(
+    client: TestClient,
+    create_quote: Callable[[str], tuple[int, str]],
+    db_fetch: Callable[..., list],
+) -> None:
+    # two requests race to answer question A (one passes the gate, one fails it). The quote
+    # is locked per submission, so exactly one gets in and the other sees A as already
+    # answered (409) - the loser can't overwrite the winner's answer.
+    from concurrent.futures import ThreadPoolExecutor
+
+    for _ in range(5):  # a race is hit-or-miss, so try a few quotes
+        quote_id, token = create_quote(PRODUCT)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [
+                pool.submit(_answer, client, quote_id, token, "Q_SEQ_A", value)
+                for value in ("false", "true")
+            ]
+            statuses = sorted(f.result().status_code for f in futures)
+        assert statuses == [200, 409]
+
+        rows = db_fetch(
+            "SELECT 1 FROM quote_answer qa JOIN uw_question q ON q.id = qa.question_id "
+            "WHERE qa.quote_id = $1 AND q.code = 'Q_SEQ_A'",
+            quote_id,
+        )
+        assert len(rows) == 1

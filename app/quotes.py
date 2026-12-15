@@ -142,6 +142,12 @@ async def submit_answers(
     async with pool.acquire() as conn:
         async with conn.transaction():
             sequential = await _flow_mode(conn, quote_id) == "sequential"
+            if sequential:
+                # one submission at a time per quote. Without this, two parallel requests
+                # could both pass the "is this the next question" check below before either
+                # one writes, and the second would overwrite the first (e.g. retry a
+                # failed gate). The lock is held until this transaction ends.
+                await conn.execute("SELECT id FROM quote WHERE id = $1 FOR UPDATE", quote_id)
             try:
                 for answer in body.answers:
                     if sequential:
@@ -156,12 +162,18 @@ async def submit_answers(
                                 detail=f"Question {answer.question_code} isn't available yet "
                                 "(or the flow already ended)",
                             )
+                    # sequential answers are write-once: plain INSERT, so an existing answer
+                    # can never be overwritten (a conflict would fail loudly instead)
+                    on_conflict = (
+                        ""
+                        if sequential
+                        else "ON CONFLICT (quote_id, question_id) DO UPDATE SET answer_text = EXCLUDED.answer_text"
+                    )
                     await conn.execute(
-                        """
+                        f"""
                         INSERT INTO quote_answer (quote_id, question_id, answer_text)
                         VALUES ($1, $2, $3)
-                        ON CONFLICT (quote_id, question_id)
-                        DO UPDATE SET answer_text = EXCLUDED.answer_text
+                        {on_conflict}
                         """,
                         quote_id,
                         question_id_by_code[answer.question_code],

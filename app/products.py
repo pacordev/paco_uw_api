@@ -4,10 +4,11 @@
 applicant-facing client would hand them the answer key.
 """
 
-from fastapi import APIRouter, Header, HTTPException
+from fastapi import APIRouter, Header, HTTPException, Request, Response
 
 from app import db
 from app.admin import _require_admin
+from app.limiter import limiter
 from app.models import AdminQuestionOut, ProductOut, QuestionOut
 
 router = APIRouter()
@@ -23,7 +24,14 @@ async def list_products() -> list[ProductOut]:
 # AdminQuestionOut first: a valid admin key gets the gate fields too, everyone else gets
 # plain QuestionOut objects, which don't match it (no on_fail_outcome) and so never carry them
 @router.get("/products/{code}/questions", response_model=list[AdminQuestionOut | QuestionOut])
+# same ceiling as the admin endpoints (20/minute, see app/admin.py) instead of the app-wide
+# 60/minute: this route also takes an optional X-Admin-Key, so it's another place someone
+# could try guessing the key, and it shouldn't be an easier one. An applicant loads this
+# once per product they pick, so 20/minute is plenty.
+@limiter.limit("20/minute")
 async def list_product_questions(
+    request: Request,
+    response: Response,
     code: str,
     x_admin_key: str | None = Header(None, alias="X-Admin-Key"),
 ) -> list[AdminQuestionOut] | list[QuestionOut]:

@@ -51,7 +51,7 @@ underwritting_api/
 │   ├── models.py     # Pydantic response shapes
 │   ├── products.py   # GET /products, GET /products/{code}/questions
 │   ├── quotes.py     # POST /quotes, POST /quotes/{quote_id}/answers, POST /quotes/{quote_id}/evaluate
-│   ├── admin.py      # POST /products, .../questions, .../rules + GET .../rules (admin-only)
+│   ├── admin.py      # POST /products, .../questions, .../rules + GET/PUT/DELETE rules (admin-only)
 │   └── body_limit.py # ASGI middleware capping request body size (Content-Length + streamed backstop)
 ├── tests/            # pytest contract tests, see "Running the test suite" below
 │   ├── conftest.py   # test DB rebuild, TestClient fixture, create_quote/db_fetch helpers
@@ -170,6 +170,15 @@ a 401.
   `product_question.expected_answer` is never returned publicly — a rule's conditions are the
   exact thresholds (e.g. `Q_BMI > 32 → decline`) that decide an outcome, so handing them to an
   applicant would hand them the answer key.
+- `PUT /products/{code}/rules/{rule_id}` — same body as `POST .../rules` → the updated rule.
+  Edits in place (same `id`): the rule's fields are updated and its conditions are replaced as
+  a whole, in one transaction. 404 on an unknown product, an unknown `question_code`, or a
+  `rule_id` that doesn't belong to that product; 422 on empty `conditions`. Nothing stores
+  which rule decided a past evaluation (`quote_evaluation` keeps only the outcome), so old
+  results keep their outcome but their "which rule" detail is worked out from the rules as
+  they are now.
+- `DELETE /products/{code}/rules/{rule_id}` → 204, no body. The rule's conditions go with it
+  (`ON DELETE CASCADE`). 404 if the rule doesn't exist on that product. No undo.
 
 ## Security
 
@@ -219,7 +228,7 @@ exception — they're not applicant-facing, and use their own single-key model i
   trade-off, since this guards against abuse rather than a case a working frontend should
   ever hit.
 - **Admin key.** `POST /products`, `POST /products/{code}/questions`, `POST /products/{code}/rules`,
-  and `GET /products/{code}/rules` mutate or expose the shared catalog, so they're
+  `GET`/`PUT`/`DELETE /products/{code}/rules[/{rule_id}]` mutate or expose the shared catalog, so they're
   gated by a static `X-Admin-Key` header checked against the `ADMIN_API_KEY` env var — there's
   exactly one admin, not one caller per resource, so the per-quote-token ownership model
   doesn't fit here. Missing the header is a 422 (FastAPI's own request validation, before

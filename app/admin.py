@@ -49,6 +49,19 @@ def _require_admin(x_admin_key: str = Header(..., alias="X-Admin-Key")) -> None:
         raise HTTPException(status_code=401, detail="Invalid admin key")
 
 
+async def _question_ids_for(pool: asyncpg.Pool, conditions: list[RuleConditionIn]) -> dict[str, int]:
+    # resolve question_code -> question_id up front, same reasoning as
+    # app/quotes.py's submit_answers: a bad code should fail clearly, not as an opaque
+    # FK violation mid-transaction. Shared by add + update rule.
+    codes = [c.question_code for c in conditions]
+    rows = await pool.fetch("SELECT id, code FROM uw_question WHERE code = ANY($1::text[])", codes)
+    question_id_by_code = {row["code"]: row["id"] for row in rows}
+    missing = sorted(set(codes) - question_id_by_code.keys())
+    if missing:
+        raise HTTPException(status_code=404, detail=f"Unknown question_code(s): {missing}")
+    return question_id_by_code
+
+
 @router.post("/products", response_model=ProductOut, status_code=201)
 @limiter.limit("20/minute")
 async def create_product(
@@ -159,15 +172,7 @@ async def add_product_rule(
     if product is None:
         raise HTTPException(status_code=404, detail=f"Unknown product code: {code}")
 
-    # resolve question_code -> question_id up front, same reasoning as
-    # app/quotes.py's submit_answers: a bad code should fail clearly, not as an opaque
-    # FK violation mid-transaction
-    codes = [c.question_code for c in body.conditions]
-    rows = await pool.fetch("SELECT id, code FROM uw_question WHERE code = ANY($1::text[])", codes)
-    question_id_by_code = {row["code"]: row["id"] for row in rows}
-    missing = sorted(set(codes) - question_id_by_code.keys())
-    if missing:
-        raise HTTPException(status_code=404, detail=f"Unknown question_code(s): {missing}")
+    question_id_by_code = await _question_ids_for(pool, body.conditions)
 
     async with pool.acquire() as conn:
         async with conn.transaction():
@@ -258,3 +263,97 @@ async def list_product_rules(
         )
         for r in rules
     ]
+
+
+# In-place edit: same rule id, new name/priority/outcome/stop flag, and the conditions are
+# swapped wholesale (old ones deleted, new ones inserted) instead of diffed - much simpler,
+# and it all happens in one transaction so a failure part-way leaves the old rule untouched.
+# Note: nothing stores which rule decided a past evaluation (quote_evaluation only keeps the
+# outcome), so old results keep their outcome but the "which rule" detail is always worked
+# out live from the rules as they are now.
+@router.put("/products/{code}/rules/{rule_id}", response_model=RuleOut)
+@limiter.limit("20/minute")
+async def update_product_rule(
+    request: Request,
+    response: Response,
+    code: str,
+    rule_id: int,
+    body: RuleCreate,
+    x_admin_key: str = Header(..., alias="X-Admin-Key"),
+) -> RuleOut:
+    _require_admin(x_admin_key)
+    pool = db.get_pool()
+
+    product = await pool.fetchrow("SELECT id FROM insurance_product WHERE code = $1", code)
+    if product is None:
+        raise HTTPException(status_code=404, detail=f"Unknown product code: {code}")
+
+    question_id_by_code = await _question_ids_for(pool, body.conditions)
+
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            # product_id in the WHERE so a rule can only be edited through its own product
+            updated = await conn.fetchrow(
+                """
+                UPDATE uw_rule
+                SET name = $3, priority = $4, outcome = $5, stop_evaluation = $6
+                WHERE id = $1 AND product_id = $2
+                RETURNING id
+                """,
+                rule_id,
+                product["id"],
+                body.name,
+                body.priority,
+                body.outcome,
+                body.stop_evaluation,
+            )
+            if updated is None:
+                raise HTTPException(status_code=404, detail=f"Unknown rule id {rule_id} on product {code}")
+
+            await conn.execute("DELETE FROM uw_rule_condition WHERE rule_id = $1", rule_id)
+            for condition in body.conditions:
+                await conn.execute(
+                    """
+                    INSERT INTO uw_rule_condition (rule_id, question_id, operator, value)
+                    VALUES ($1, $2, $3, $4)
+                    """,
+                    rule_id,
+                    question_id_by_code[condition.question_code],
+                    condition.operator,
+                    condition.value,
+                )
+
+    return RuleOut(
+        id=rule_id,
+        product_code=code,
+        name=body.name,
+        priority=body.priority,
+        outcome=body.outcome,
+        stop_evaluation=body.stop_evaluation,
+        conditions=[RuleConditionIn(**c.model_dump()) for c in body.conditions],
+    )
+
+
+# The rule's conditions go with it (uw_rule_condition.rule_id is ON DELETE CASCADE) and
+# nothing else points at uw_rule, so past quotes/evaluations are untouched.
+@router.delete("/products/{code}/rules/{rule_id}", status_code=204)
+@limiter.limit("20/minute")
+async def delete_product_rule(
+    request: Request,
+    response: Response,
+    code: str,
+    rule_id: int,
+    x_admin_key: str = Header(..., alias="X-Admin-Key"),
+) -> None:
+    _require_admin(x_admin_key)
+    pool = db.get_pool()
+
+    product = await pool.fetchrow("SELECT id FROM insurance_product WHERE code = $1", code)
+    if product is None:
+        raise HTTPException(status_code=404, detail=f"Unknown product code: {code}")
+
+    deleted = await pool.fetchrow(
+        "DELETE FROM uw_rule WHERE id = $1 AND product_id = $2 RETURNING id", rule_id, product["id"]
+    )
+    if deleted is None:
+        raise HTTPException(status_code=404, detail=f"Unknown rule id {rule_id} on product {code}")
